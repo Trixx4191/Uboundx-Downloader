@@ -18,7 +18,7 @@
 
 ## What is UnboundX Downloader?
 
-UnboundX Downloader is a Python CLI tool that **recursively mirrors any Apache or nginx directory listing**  to your local machine — preserving the exact remote folder structure and downloading only what's new.
+UnboundX Downloader is a Python CLI tool that **recursively mirrors Apache/nginx directory listings** and can download all public videos from a PeerTube browse page — preserving the remote structure where applicable and downloading only what's new.
 
 Perfect for archiving conference talks, security slides, PDFs, and course videos from open directory indexes.
 
@@ -36,6 +36,7 @@ Perfect for archiving conference talks, security slides, PDFs, and course videos
 | 🐢 | **Polite delay** — configurable pause between requests |
 | 🧹 | **Clean partials** — failed/incomplete files are auto-removed |
 | 🖥️ | **GUI mode** — optional `gui.py` for a desktop interface |
+| ▶️ | **PeerTube support** — downloads public videos from `/videos/browse` pages |
 
 ---
 
@@ -113,6 +114,19 @@ python downloader.py \
 python gui.py
 ```
 
+### PeerTube browse pages
+
+Set `BASE_URL` to a public PeerTube browse page, or pass it with `--url`:
+
+```bash
+python downloader.py \
+  --url "https://prozone.media/videos/browse" \
+  --out ./downloads \
+  --delay 1.0
+```
+
+The downloader uses the site's public API to enumerate videos and `yt-dlp` to save each video. Only content you are authorized to download should be saved. Login-only, private, or DRM-protected videos are not supported.
+
 ---
 
 ## Output Structure
@@ -142,7 +156,7 @@ All defaults live in `config.py`. CLI flags override at runtime.
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `BASE_URL` | *(pwn.college RE slides)* | Directory URL to crawl |
+| `BASE_URL` | `https://prozone.media/videos/browse` | Directory or PeerTube browse URL |
 | `OUTPUT_DIR` | `./downloads` | Local root for saved files |
 | `EXTENSIONS` | `mp4 mkv pdf pptx ppt` | File types to download |
 | `DELAY_SEC` | `0.5` | Seconds between requests |
@@ -157,6 +171,7 @@ All defaults live in `config.py`. CLI flags override at runtime.
 | Python | ≥ 3.10 |
 | `requests` | ≥ 2.28 |
 | `beautifulsoup4` | ≥ 4.12 |
+| `yt-dlp` | ≥ 2025.1.26 |
 
 ```bash
 pip install -r requirements.txt

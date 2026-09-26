@@ -9,6 +9,7 @@ import sys
 import time
 import urllib.parse
 from bs4 import BeautifulSoup
+from peertube import download_videos, is_browse_url
 
 try:
     import config as cfg
@@ -189,6 +190,21 @@ def main():
     print(f'TIMEOUT    : {args.timeout}s')
     print(f'BACKEND    : {_BACKEND}')
     print('=' * 60)
+
+    if is_browse_url(url):
+        def log_event(event):
+            if event.get('status') == 'video':
+                print(f"  [V] {event['url']}")
+            elif event.get('status') == 'error':
+                print(f"  [X] {event['url']}: {event['error']}")
+            elif event.get('status') == 'downloading':
+                percent = event.get('_percent_str', '').strip()
+                print(f"  [D] {percent} {event.get('filename', '')}", end='\r')
+            elif event.get('status') == 'finished':
+                print(f"\n  [✓] Saved {event.get('filename', '')}")
+
+        download_videos(url, output_dir, _SESSION, args.timeout, args.delay, log_event)
+        return
 
     global _base_url
     _base_url = url

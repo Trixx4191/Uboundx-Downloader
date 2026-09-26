@@ -1,6 +1,6 @@
 # UnboundX Downloader Configuration
 
-BASE_URL = "https://infocon.org/skills/pwn.college%20-%20Hacking/Slides/04%20Reverse%20Engineering/"
+BASE_URL = "https://prozone.media/videos/browse"
 
 OUTPUT_DIR = "./downloads"
 

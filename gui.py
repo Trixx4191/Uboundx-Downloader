@@ -15,6 +15,7 @@ from tkinter import filedialog
 from datetime import datetime
 
 from bs4 import BeautifulSoup
+from peertube import download_videos, is_browse_url
 
 try:
     import config as cfg
@@ -194,7 +195,28 @@ def run_download(url, output_dir, exts, delay, timeout):
     msg("log", text=f"{'='*54}", color=GREEN3)
 
     try:
-        scrape(url, output_dir, exts, delay, timeout, stats)
+        if is_browse_url(url):
+            def log_event(event):
+                status = event.get("status")
+                if status == "video":
+                    msg("log", text=f"SCAN  {event['url']}", color=GREEN2)
+                elif status == "error":
+                    stats["failed"] += 1
+                    msg("stats", **stats)
+                    msg("log", text=f"FAIL  {event['url']}: {event['error']}", color=RED)
+                elif status == "downloading":
+                    msg("file_start", name=os.path.basename(event.get("filename", "video")))
+                    msg("progress", done=event.get("downloaded_bytes", 0),
+                        total=event.get("total_bytes") or event.get("total_bytes_estimate", 0))
+                elif status == "finished":
+                    stats["downloaded"] += 1
+                    stats["bytes"] += event.get("total_bytes", 0) or 0
+                    msg("stats", **stats)
+                    msg("file_done", name=os.path.basename(event.get("filename", "video")))
+
+            download_videos(url, output_dir, _SESSION, timeout, delay, log_event)
+        else:
+            scrape(url, output_dir, exts, delay, timeout, stats)
     except Exception as e:
         msg("log", text=f"FATAL {e}", color=RED)
 

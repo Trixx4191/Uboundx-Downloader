@@ -30,7 +30,7 @@ IMAGE_EXT = {"jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "tif", "tiff", 
 VIDEO_EXT = {"mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "mpg", "mpeg", "3gp", "ts", "m3u8", "mpd", "ogv"}
 AUDIO_EXT = {"mp3", "m4a", "aac", "flac", "wav", "ogg", "oga", "opus", "wma", "mid", "midi"}
 DOC_EXT = {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "txt", "csv",
-           "epub", "mobi", "djvu", "md", "tex", "ps", "xps", "srt", "vtt"}
+           "epub", "mobi", "djvu", "md", "rst", "tex", "ps", "xps", "srt", "vtt"}
 ARCHIVE_EXT = {"zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "iso", "img", "dmg", "apk",
                "exe", "msi", "deb", "rpm", "appimage", "jar", "whl", "torrent", "bin"}
 CODE_EXT = {"js", "mjs", "css", "json", "xml", "py", "c", "cpp", "h", "java", "go", "rs", "rb", "sh",
@@ -60,6 +60,8 @@ CSS_URL_RE = re.compile(r"""url\(\s*['"]?([^'")]+?)['"]?\s*\)""", re.IGNORECASE)
 WP_SIZE_RE = re.compile(r"-\d{2,5}x\d{2,5}(?=\.(?:jpe?g|png|gif|webp|avif)$)", re.IGNORECASE)
 SHOPIFY_SIZE_RE = re.compile(r"_(?:\d{2,5}x\d{0,5}|\d{0,5}x\d{2,5}|pico|icon|thumb|small|compact|medium|large|grande)"
                              r"(?:@\dx)?(?=\.(?:jpe?g|png|gif|webp)$)", re.IGNORECASE)
+MEDIAWIKI_THUMB_RE = re.compile(r"^(.*?)/thumb(/[0-9a-f]/[0-9a-f]{2}/[^/]+)/[^/]*\d+px-[^/]+$")
+MEDIAWIKI_PAGE_RE = re.compile(r"/wiki/[^/:]+:[^/]+$|[?&]title=[^&:]+:", re.I)
 RESIZE_PARAMS = {"w", "h", "width", "height", "resize", "fit", "crop", "quality", "q", "auto", "dpr",
                  "size", "sz", "scale", "blur", "fm", "format", "ar", "strip"}
 
@@ -114,6 +116,11 @@ def unwrap(url):
                     or "image" in path.lower() or "proxy" in path.lower()):
                 return urllib.parse.urljoin(url, inner), url
 
+    # MediaWiki (Wikipedia, Wikimedia Commons, Fandom, ...): /thumb/a/ab/Name.jpg/250px-Name.jpg -> /a/ab/Name.jpg
+    m = MEDIAWIKI_THUMB_RE.search(path)
+    if m:
+        return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, m.group(1) + m.group(2), "", "", "")), url
+
     # Cloudflare Images / Nuxt IPX: /cdn-cgi/image/<options>/<path>, /_ipx/<options>/<path>
     for marker in ("/cdn-cgi/image/", "/_ipx/"):
         if marker in path:
@@ -125,7 +132,13 @@ def unwrap(url):
                     return inner, url
                 return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, "/" + inner, "", "", "")), url
 
-    if ext_of(url) not in IMAGE_EXT:
+    ext = ext_of(url)
+    if ext not in IMAGE_EXT:
+        # Extension-less image CDNs (imgix, Unsplash, Contentful): strip resize parameters
+        # when at least two of them are present.
+        if ext == "" and len(set(query) & RESIZE_PARAMS) >= 2:
+            kept = [(k, v) for k, vs in query.items() for v in vs if k.lower() not in RESIZE_PARAMS]
+            return urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(kept))), url
         return url, None
 
     # WordPress / Shopify resized copies
@@ -221,7 +234,9 @@ def extract(html, page_url):
         if tag in ("a", "area"):
             href = attrs.get("href")
             if isinstance(href, str):
-                if ext_of(absolute(href) or "") in FILE_EXT:
+                if MEDIAWIKI_PAGE_RE.search(href):
+                    pass  # MediaWiki "File:x.jpg" description page; its <img> is picked up below
+                elif ext_of(absolute(href) or "") in FILE_EXT:
                     inner = el.find("img")
                     thumb = absolute(inner.get("src")) if inner and isinstance(inner.get("src"), str) else None
                     add_file(href, thumb=thumb, title=title or el.get_text(" ", strip=True)[:120] or None)
@@ -308,3 +323,67 @@ def extract(html, page_url):
     for embed in embeds:
         result.append({"url": embed, "fallback": None, "thumb": None, "title": None, "embed": True})
     return result, pages
+
+
+# ---------------------------------------------------------------------- readable page text
+
+_STRIP_TAGS = ("script", "style", "noscript", "nav", "header", "footer", "aside", "form",
+               "button", "svg", "iframe", "input", "select", "label")
+_BLOCK_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "pre", "figcaption")
+
+
+def _text_weight(el):
+    return sum(len(p.get_text(" ", strip=True)) for p in el.find_all("p", recursive=True))
+
+
+def readable(html, page_url="", fmt="text"):
+    """Pull the main readable content out of an HTML page.
+
+    Returns (title, body). `fmt` is "text" (plain) or "md" (light Markdown).
+    Boilerplate (nav, header, footer, scripts, …) is removed and the densest
+    text container is kept, so article and essay bodies come out clean.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    title = ""
+    if soup.title and soup.title.string:
+        title = soup.title.string.strip()
+    h1 = soup.find("h1")
+    if h1 and h1.get_text(strip=True):
+        title = h1.get_text(" ", strip=True)
+
+    for tag in soup(list(_STRIP_TAGS)):
+        tag.decompose()
+    for el in soup.find_all(attrs={"hidden": True}):
+        el.decompose()
+
+    # Pick the container with the most paragraph text: <article>/<main> if present, else the best block.
+    root = soup.find("article") or soup.find("main")
+    if root is None or _text_weight(root) < 200:
+        candidates = soup.find_all(["div", "section", "article", "main"])
+        best = max(candidates, key=_text_weight, default=None)
+        if best is not None and _text_weight(best) >= _text_weight(root or soup.body or soup):
+            root = best
+    root = root or soup.body or soup
+
+    lines, seen = [], set()
+    for el in root.find_all(_BLOCK_TAGS):
+        text = el.get_text(" ", strip=True)
+        if not text or len(text) < 2:
+            continue
+        key = text[:120]
+        if key in seen:
+            continue
+        seen.add(key)
+        if fmt == "md":
+            if el.name in ("h1", "h2", "h3", "h4", "h5", "h6"):
+                text = "#" * int(el.name[1]) + " " + text
+            elif el.name == "li":
+                text = "- " + text
+            elif el.name == "blockquote":
+                text = "> " + text
+        lines.append(text)
+
+    body = "\n\n".join(lines).strip()
+    if fmt == "md" and title:
+        body = f"# {title}\n\n" + body if not body.startswith("# ") else body
+    return title, body

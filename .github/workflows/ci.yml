@@ -42,7 +42,7 @@ jobs:
           flake8 . --count --exit-zero --max-complexity=10 --max-line-length=120 --statistics
 
       - name: Check imports resolve
-        run: python -c "import downloader; import engine; import config"
+        run: python -c "import downloader, engine, extract, sources, config, install"
 
       - name: Run tests
         run: python -m unittest discover -s tests -v

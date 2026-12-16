@@ -1,42 +1,23 @@
 #!/usr/bin/env python3
 """
-UnboundX Downloader — GUI (Debug Fixed)
+UnboundX Downloader — GUI
 Run: python gui.py
 """
 
-import os
-import sys
-import time
 import queue
 import threading
-import urllib.parse
 import tkinter as tk
 from tkinter import filedialog
 from datetime import datetime
 
-from bs4 import BeautifulSoup
-from peertube import download_videos, is_browse_url
+from engine import MODES, Engine, Options, make_session
 
 try:
     import config as cfg
 except ImportError:
     cfg = None
 
-try:
-    from curl_cffi import requests as curl_requests
-    _SESSION = curl_requests.Session(impersonate="chrome120")
-    _BACKEND = "curl_cffi chrome120"
-except ImportError:
-    import requests as _fallback
-    _SESSION = _fallback.Session()
-    _BACKEND = "requests (install curl_cffi for TLS bypass)"
-
-_SESSION.headers.update(getattr(cfg, 'HEADERS', {
-    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:124.0) Gecko/20100101 Firefox/124.0",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.5",
-    "Accept-Encoding": "gzip, deflate, br",
-}))
+_SESSION, _BACKEND = make_session()
 
 # constants 
 
@@ -58,174 +39,69 @@ CHUNK    = 512 * 1024
 
 DEFAULT_EXTS = ["mp4", "mkv", "pdf", "pptx", "ppt" , "zip"]
 
-_base_url   = ""
 _stop_event = threading.Event()
 _msg_queue  = queue.Queue()
 
-# download logic 
-
-def url_to_local(file_url, base_url, output_dir):
-    relative = urllib.parse.unquote(file_url[len(base_url):])
-    return os.path.join(output_dir, relative.lstrip("/"))
-
-def is_target(href, exts):
-    lower = href.lower().split("?")[0]
-    return any(lower.endswith("." + e) for e in exts)
-
-def is_subdir(href):
-    return (href.endswith("/") and not href.startswith("?")
-            and not href.startswith("/") and not href.startswith("http")
-            and href != "../")
+# download logic
 
 def msg(kind, **kw):
     _msg_queue.put({"kind": kind, **kw})
 
-def scrape(url, output_dir, exts, delay, timeout, stats):
-    if _stop_event.is_set():
-        return
-    msg("log", text=f"SCAN  {url}", color=GREEN2)
 
-    for attempt in range(1, 4):
-        if _stop_event.is_set():
-            return
-        try:
-            r = _SESSION.get(url, timeout=30)
-            r.raise_for_status()
-            break
-        except Exception as e:
-            status = getattr(e.response, 'status_code', None) if hasattr(e, 'response') else None
-            if status == 403:
-                msg("log", text=f"403 Forbidden - WAF/Cloudflare: {url}", color=RED)
-                msg("log", text="Try higher delay or cloudscraper.", color=AMBER)
-                return
-            if attempt == 3:
-                msg("log", text=f"FAIL  {url}  ({e})", color=RED)
-                return
-            wait = attempt * 3
-            msg("log", text=f"ERR   attempt {attempt}/3 — retry in {wait}s", color=AMBER)
-            time.sleep(wait)
+LEVEL_COLORS = {"info": GREEN2, "warn": AMBER, "error": RED, "dim": GRAY}
 
-    soup  = BeautifulSoup(r.text, "html.parser")
-    links = [a.get('href') for a in soup.find_all("a", href=True) if a.get('href')]
 
-    # Dir listing validation
-    text_lower = r.text.lower()
-    if len(links) == 0 or 'index of' not in text_lower:
-        msg("log", text=f"FAIL No dir listing/blocked (WAF/SPA): {url}", color=RED)
-        msg("log", text="Expected 'Index of /' page. For JS sites use browser tool.", color=AMBER)
-        return
-    text_lower = r.text.lower()
-    if "wordpress" in text_lower or "wp-content" in text_lower:
-        msg("log", text="WARN: WordPress site. Needs 'Index of /' listing.", color=AMBER)
-    elif "youtube" in url.lower():
-        msg("log", text="WARN: YouTube - use yt-dlp. Dir listings only.", color=AMBER)
+def on_event(ev):
+    status = ev.get("status")
+    if status == "log":
+        msg("log", text=ev["text"], color=LEVEL_COLORS.get(ev["level"], GREEN2))
+    elif status == "scan":
+        msg("log", text=f"SCAN  {ev['url']}", color=GREEN2)
+    elif status == "video":
+        msg("log", text=f"MEDIA {ev['url']}", color=GREEN2)
+    elif status == "file_start":
+        msg("log", text=f"DL    {ev['name']}", color=GREEN)
+        msg("file_start", name=ev["name"])
+    elif status == "progress":
+        msg("progress", done=ev["done"], total=ev["total"], name=ev.get("name", ""))
+        if ev.get("name"):
+            msg("file_start", name=ev["name"])
+    elif status == "file_done":
+        size = ev.get("bytes")
+        extra = f"  ({size / 1e6:.1f} MB)" if size else ""
+        msg("log", text=f"DONE  {ev['name']}{extra}", color=GREEN)
+        msg("file_done", name=ev["name"])
+    elif status == "skip":
+        msg("log", text=f"SKIP  {ev['name']}", color=GRAY)
+    elif status == "fail":
+        msg("log", text=f"FAIL  {ev['url']}: {ev['error']}", color=RED)
+    elif status == "stats":
+        msg("stats", downloaded=ev["downloaded"], skipped=ev["skipped"],
+            failed=ev["failed"], bytes=ev["bytes"])
 
-    for href in links:
-        if _stop_event.is_set():
-            return
-        abs_url = urllib.parse.urljoin(url, href)
-        if is_target(href, exts):
-            local = url_to_local(abs_url, _base_url, output_dir)
-            download_file(abs_url, local, timeout, stats)
-            time.sleep(delay)
-        elif is_subdir(href):
-            scrape(abs_url, output_dir, exts, delay, timeout, stats)
 
-def download_file(url, local_path, timeout, stats):
-    if _stop_event.is_set():
-        return
-    filename = os.path.basename(local_path)
-
-    if os.path.exists(local_path):
-        msg("log", text=f"SKIP  {filename}", color=GRAY)
-        stats["skipped"] += 1
-        msg("stats", **stats)
-        return
-
-    os.makedirs(os.path.dirname(local_path), exist_ok=True)
-    msg("log", text=f"DL    {filename}", color=GREEN)
-    msg("file_start", name=filename)
-
-    for attempt in range(1, 4):
-        if _stop_event.is_set():
-            return
-        try:
-            r = _SESSION.get(url, stream=True, timeout=timeout)
-            r.raise_for_status()
-            total = int(r.headers.get("content-length", 0))
-            done  = 0
-
-            with open(local_path, "wb") as fh:
-                for chunk in r.iter_content(chunk_size=CHUNK):
-                    if _stop_event.is_set():
-                        fh.close()
-                        os.remove(local_path)
-                        return
-                    fh.write(chunk)
-                    done += len(chunk)
-                    msg("progress", done=done, total=total, name=filename)
-
-            stats["downloaded"] += 1
-            stats["bytes"] += done
-            msg("stats", **stats)
-            msg("file_done", name=filename)
-            msg("log", text=f"DONE  {filename}  ({done/1e6:.1f} MB)", color=GREEN)
-            return
-
-        except Exception as e:
-            msg("log", text=f"ERR   {filename} attempt {attempt}/3: {e}", color=AMBER)
-            if os.path.exists(local_path):
-                os.remove(local_path)
-            if attempt < 3:
-                time.sleep(attempt * 3)
-
-    stats["failed"] += 1
-    msg("stats", **stats)
-    msg("log", text=f"FAIL  {filename}", color=RED)
-
-def run_download(url, output_dir, exts, delay, timeout):
-    global _base_url
-    _base_url = url
-    stats = {"downloaded": 0, "skipped": 0, "failed": 0, "bytes": 0}
-    msg("log", text=f"{'='*54}", color=GREEN3)
-    msg("log", text=f"TARGET  {url}", color=GREEN)
-    msg("log", text=f"OUTPUT  {output_dir}", color=GREEN2)
-    msg("log", text=f"TYPES   {' '.join(exts)}", color=GREEN2)
+def run_download(opts):
+    msg("log", text=f"{'=' * 54}", color=GREEN3)
+    msg("log", text=f"TARGET  {opts.url}", color=GREEN)
+    msg("log", text=f"OUTPUT  {opts.output_dir}", color=GREEN2)
+    msg("log", text=f"TYPES   {' '.join(opts.extensions)}", color=GREEN2)
+    msg("log", text=f"MODE    {opts.mode}  depth={opts.depth}  render={opts.render}", color=GREEN2)
     msg("log", text=f"BACKEND {_BACKEND}", color=GREEN2)
-    msg("log", text=f"{'='*54}", color=GREEN3)
+    msg("log", text=f"{'=' * 54}", color=GREEN3)
 
+    stats = {"downloaded": 0, "skipped": 0, "failed": 0, "bytes": 0}
     try:
-        if is_browse_url(url):
-            def log_event(event):
-                status = event.get("status")
-                if status == "video":
-                    msg("log", text=f"SCAN  {event['url']}", color=GREEN2)
-                elif status == "error":
-                    stats["failed"] += 1
-                    msg("stats", **stats)
-                    msg("log", text=f"FAIL  {event['url']}: {event['error']}", color=RED)
-                elif status == "downloading":
-                    msg("file_start", name=os.path.basename(event.get("filename", "video")))
-                    msg("progress", done=event.get("downloaded_bytes", 0),
-                        total=event.get("total_bytes") or event.get("total_bytes_estimate", 0))
-                elif status == "finished":
-                    stats["downloaded"] += 1
-                    stats["bytes"] += event.get("total_bytes", 0) or 0
-                    msg("stats", **stats)
-                    msg("file_done", name=os.path.basename(event.get("filename", "video")))
-
-            download_videos(url, output_dir, _SESSION, timeout, delay, log_event)
-        else:
-            scrape(url, output_dir, exts, delay, timeout, stats)
+        stats = Engine(opts, session=_SESSION, log=on_event, stop_event=_stop_event).run()
     except Exception as e:
         msg("log", text=f"FATAL {e}", color=RED)
 
-    msg("log", text=f"{'='*54}", color=GREEN3)
-    done_msg = f"DONE  ↓{stats['downloaded']}  skip:{stats['skipped']}  fail:{stats['failed']}  {stats['bytes']/1e6:.1f}MB"
-    if stats['downloaded'] == 0:
-        done_msg += " | No files found. Use Apache/nginx dir listing URL ('Index of /')."
+    msg("log", text=f"{'=' * 54}", color=GREEN3)
+    done_msg = (f"DONE  ↓{stats['downloaded']}  skip:{stats['skipped']}  "
+                f"fail:{stats['failed']}  {stats['bytes'] / 1e6:.1f}MB")
+    if stats["downloaded"] + stats["skipped"] == 0:
+        done_msg += " | Nothing found. Try another MODE, raise DEPTH, or tick RENDER for JS sites."
     msg("log", text=done_msg, color=GREEN)
-    msg("log", text=f"{'='*54}", color=GREEN3)
+    msg("log", text=f"{'=' * 54}", color=GREEN3)
     msg("done")
 
 # GUI 
@@ -306,7 +182,7 @@ class App(tk.Tk):
         tk.Label(ext_row, text="FILE TYPES ▸", font=FONT_M, fg=GREEN3, bg=BG).pack(side="left", padx=(0,8))
 
         self._ext_vars = {}
-        for ext in ["mp4", "mkv", "pdf", "pptx", "ppt", "zip" ,"mp3", "jpeg", "png"]:
+        for ext in ["mp4", "mkv", "pdf", "pptx", "ppt", "zip", "mp3", "jpg", "png", "*"]:
             v = tk.BooleanVar(value=ext in DEFAULT_EXTS)
             self._ext_vars[ext] = v
             cb = tk.Checkbutton(ext_row, text=ext, variable=v,
@@ -315,6 +191,29 @@ class App(tk.Tk):
                                 activebackground=BG, relief="flat",
                                 cursor="hand2")
             cb.pack(side="left", padx=4)
+
+        # site mode / depth / render
+        opt_row = tk.Frame(self, bg=BG, pady=4)
+        opt_row.pack(fill="x", padx=18)
+        tk.Label(opt_row, text="SITE MODE  ▸", font=FONT_M, fg=GREEN3, bg=BG).pack(side="left", padx=(0, 8))
+        self._mode_var = tk.StringVar(value=getattr(cfg, "MODE", "auto") if cfg else "auto")
+        mode_menu = tk.OptionMenu(opt_row, self._mode_var, *MODES)
+        mode_menu.config(font=FONT_S, fg=GREEN, bg=DIM, activeforeground=GREEN,
+                         activebackground=BG2, relief="flat", highlightthickness=0)
+        mode_menu["menu"].config(font=FONT_S, fg=GREEN, bg=DIMMER)
+        mode_menu.pack(side="left")
+
+        tk.Label(opt_row, text="  DEPTH", font=FONT_S, fg=GREEN3, bg=BG).pack(side="left", padx=(8, 4))
+        self._depth_var = tk.IntVar(value=getattr(cfg, "DEPTH", 0) if cfg else 0)
+        tk.Spinbox(opt_row, from_=0, to=10, width=3, textvariable=self._depth_var,
+                   font=FONT_S, fg=GREEN, bg=DIMMER, buttonbackground=DIM,
+                   relief="flat", insertbackground=GREEN).pack(side="left")
+
+        self._render_var = tk.BooleanVar(value=getattr(cfg, "RENDER", False) if cfg else False)
+        tk.Checkbutton(opt_row, text="RENDER JS (Playwright)", variable=self._render_var,
+                       font=FONT_S, fg=GREEN, bg=BG, selectcolor=DIM,
+                       activeforeground=GREEN, activebackground=BG,
+                       relief="flat", cursor="hand2").pack(side="left", padx=12)
 
         tk.Frame(self, bg=GREEN3, height=1).pack(fill="x", padx=18)
 
@@ -500,8 +399,8 @@ class App(tk.Tk):
         if not url:
             self._log_line("ERROR: no URL entered", "red")
             return
-        if not url.endswith("/"):
-            url += "/"
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
 
         out = self._out_var.get().strip() or "./downloads"
         exts = [e for e, v in self._ext_vars.items() if v.get()]
@@ -519,7 +418,12 @@ class App(tk.Tk):
 
         self._dl_thread = threading.Thread(
             target=run_download,
-            args=(url, out, exts, 0.5, 120),
+            args=(Options(
+                url=url, output_dir=out, extensions=exts,
+                delay=getattr(cfg, "DELAY_SEC", 0.5) if cfg else 0.5,
+                timeout=getattr(cfg, "TIMEOUT_SEC", 120) if cfg else 120,
+                mode=self._mode_var.get(), depth=max(0, int(self._depth_var.get() or 0)),
+                render=self._render_var.get()),),
             daemon=True,
         )
         self._dl_thread.start()

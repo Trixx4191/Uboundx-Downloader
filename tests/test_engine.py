@@ -84,6 +84,39 @@ ROUTES = {
 }
 JSON_ROUTES = {"/json/": NGINX_JSON, "/json/inner/": NGINX_JSON_INNER}
 
+S3_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+<Name>mybucket</Name><IsTruncated>false</IsTruncated>
+<Contents><Key>a.jpg</Key><Size>5000</Size></Contents>
+<Contents><Key>docs/b.pdf</Key><Size>5000</Size></Contents>
+<Contents><Key>folder/</Key><Size>0</Size></Contents>
+</ListBucketResult>"""
+
+SITEMAP_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+        xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
+<url><loc>__BASE__/page/talks.html</loc>
+  <image:image><image:loc>__BASE__/pics/photo.jpg</image:loc></image:image></url>
+<url><loc>__BASE__/files/doc.pdf</loc></url>
+</urlset>"""
+
+SITEMAP_INDEX = """<?xml version="1.0" encoding="UTF-8"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+<sitemap><loc>__BASE__/child-sitemap.xml</loc></sitemap>
+</sitemapindex>"""
+
+FEED_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+<channel><title>My Podcast</title>
+<item><title>Ep 1</title><enclosure url="__BASE__/audio/ep1.mp3" type="audio/mpeg" length="5000"/></item>
+<item><title>Pic post</title><media:content url="__BASE__/pics/cover.jpg" type="image/jpeg"/></item>
+<item><title>Text only</title><link>__BASE__/page/talks.html</link></item>
+</channel></rss>"""
+
+XML_ROUTES = {"/bucket/": S3_XML, "/sitemap.xml": SITEMAP_XML,
+              "/sitemap_index.xml": SITEMAP_INDEX, "/child-sitemap.xml": SITEMAP_XML,
+              "/feed.xml": FEED_XML}
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -93,6 +126,14 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path.startswith(("/big/", "/norange/", "/slow/")):
             return self.serve_special(path)
+        if path in XML_ROUTES:
+            body = XML_ROUTES[path].replace("__BASE__", "http://" + self.headers.get("Host", "")).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/xml")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path + "/" in ROUTES or path + "/" in JSON_ROUTES:
             self.send_response(301)
             self.send_header("Location", path + "/")
@@ -353,6 +394,64 @@ class ParallelTests(unittest.TestCase):
         self.assertEqual(stats["downloaded"], 8)
         self.assertGreaterEqual(SERVER_LOG["max_active"], 3)
         self.assertLess(elapsed, 8 * 0.4 * 0.6)  # well under the sequential time
+
+
+class SourceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.base = f"http://127.0.0.1:{cls.server.server_port}"
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def discover(self, path, **kw):
+        kw.setdefault("auto_render", False)
+        out = tempfile.mkdtemp()
+        events = []
+        engine = Engine(Options(url=self.base + path, output_dir=out, delay=0, **kw),
+                        session=requests.Session(), log=events.append)
+        items = engine.discover()
+        mode = [e["text"] for e in events if e.get("status") == "log" and e["text"].startswith("Site type:")]
+        return engine, items, (mode[0] if mode else ""), out
+
+    def rels(self, items):
+        return sorted(i.rel for i in items)
+
+    def test_s3_bucket(self):
+        engine, items, mode, out = self.discover("/bucket/")
+        self.assertEqual(mode, "Site type: s3")
+        self.assertEqual(self.rels(items), ["mybucket/a.jpg", "mybucket/docs/b.pdf"])
+        self.assertEqual(items[0].size, 5000)
+        stats = engine.download(items)
+        self.assertEqual(stats["failed"], 0)
+        self.assertTrue(os.path.exists(os.path.join(out, "mybucket", "docs", "b.pdf")))
+
+    def test_sitemap_files_only(self):
+        _, items, mode, _ = self.discover("/sitemap.xml")
+        self.assertEqual(mode, "Site type: sitemap")
+        # page loc (talks.html) skipped when not saving pages; image + pdf kept
+        self.assertEqual({i.url.rsplit("/", 1)[-1] for i in items}, {"photo.jpg", "doc.pdf"})
+
+    def test_sitemap_with_pages(self):
+        _, items, _, _ = self.discover("/sitemap.xml", save_pages="text")
+        names = {i.url.rsplit("/", 1)[-1] for i in items}
+        self.assertIn("talks.html", names)
+        self.assertTrue(any(i.kind == "page" for i in items))
+
+    def test_sitemap_index_recurses(self):
+        _, items, _, _ = self.discover("/sitemap_index.xml")
+        self.assertEqual({i.url.rsplit("/", 1)[-1] for i in items}, {"photo.jpg", "doc.pdf"})
+
+    def test_rss_feed_enclosures(self):
+        _, items, mode, _ = self.discover("/feed.xml")
+        self.assertEqual(mode, "Site type: feed")
+        kinds = {i.kind for i in items}
+        self.assertEqual({i.url.rsplit("/", 1)[-1] for i in items}, {"ep1.mp3", "cover.jpg"})
+        self.assertIn("audio", kinds)
+        self.assertEqual(items[0].rel.split("/")[0], "My Podcast")
 
 
 class UnwrapTests(unittest.TestCase):

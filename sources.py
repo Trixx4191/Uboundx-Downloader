@@ -9,6 +9,10 @@ APIs used (all public, no login):
   gallery-dl        `python -m gallery_dl -J <url>` (optional, pip install gallery-dl)
   yt-dlp            flat playlist extraction (python package)
   PeerTube          /api/v1/videos
+  GitLab            https://<host>/api/v4  (set GITLAB_TOKEN for private/self-hosted projects)
+  S3 / object store ListBucketResult XML (AWS S3, DigitalOcean Spaces, Cloudflare R2, MinIO, GCS XML)
+  Sitemaps          sitemap.xml / sitemapindex (gzip supported)
+  RSS / Atom        feed enclosures, media:content and item pages (podcasts, blog media)
 """
 
 import json
@@ -469,5 +473,323 @@ def peertube(engine):
             return
 
 
+# ----------------------------------------------------------------------------- shared XML helpers
+
+def _lname(tag):
+    """Local tag name, lower-cased, with any XML namespace stripped."""
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def _child_text(el, name):
+    for c in list(el):
+        if _lname(c.tag) == name and c.text:
+            return c.text.strip()
+    return ""
+
+
+def _fetch_xml(engine, url):
+    """Return the text of an XML document, transparently decompressing .gz sitemaps."""
+    if url.lower().split("?", 1)[0].endswith(".gz"):
+        import gzip
+        engine.check_stop()
+        r = engine.session.get(url, timeout=60)
+        r.raise_for_status()
+        return gzip.decompress(r.content).decode("utf-8", "replace")
+    page = engine.fetch(url)
+    return page.text if page else None
+
+
+def _parse_xml(text):
+    import xml.etree.ElementTree as ET
+    return ET.fromstring(text.encode("utf-8", "replace"))
+
+
+# ----------------------------------------------------------------------------- S3 / object storage
+
+def s3(engine):
+    """List an S3-style bucket from its ListBucketResult XML (handles pagination)."""
+    base = engine.start_url.split("#", 1)[0]
+    p = urllib.parse.urlparse(base)
+    query = dict(urllib.parse.parse_qsl(p.query))
+    prefix = query.get("prefix", "")
+    endpoint = urllib.parse.urlunparse((p.scheme, p.netloc, p.path, "", "", ""))
+    if not endpoint.endswith("/"):
+        endpoint += "/"
+
+    token = marker = None
+    bucket = ""
+    total = 0
+    while True:
+        params = {}
+        if prefix:
+            params["prefix"] = prefix
+        if token:
+            params["list-type"] = "2"
+            params["continuation-token"] = token
+        elif marker:
+            params["marker"] = marker
+        req = endpoint + ("?" + urllib.parse.urlencode(params) if params else "")
+        text = _fetch_xml(engine, req)
+        if text is None:
+            return
+        root = _parse_xml(text)
+        if _lname(root.tag) != "listbucketresult":
+            raise RuntimeError("Not an S3 bucket listing (no ListBucketResult). The bucket may block listing.")
+        bucket = bucket or _child_text(root, "name") or p.netloc.split(".")[0]
+        last_key = truncated = None
+        next_token = None
+        for el in root:
+            tag = _lname(el.tag)
+            if tag == "contents":
+                key = _child_text(el, "key")
+                if not key or key.endswith("/"):
+                    continue
+                last_key = key
+                try:
+                    size = int(_child_text(el, "size") or 0)
+                except ValueError:
+                    size = 0
+                url = endpoint + urllib.parse.quote(key)
+                kind = extract.kind_of(key)
+                engine.add(url, source="s3", rel=f"{bucket}/{key}", size=size,
+                           kind=None if kind != "page" else "other",
+                           thumb=url if kind == "image" and size and size < 4_000_000 else None)
+                total += 1
+            elif tag == "istruncated":
+                truncated = (el.text or "").strip().lower() == "true"
+            elif tag == "nextcontinuationtoken":
+                next_token = (el.text or "").strip()
+            elif tag == "nextmarker":
+                marker = (el.text or "").strip()
+        engine.log(f"S3 bucket {bucket}: {total} file(s) so far")
+        if next_token:
+            token, marker = next_token, None
+        elif truncated and (marker or last_key):
+            token, marker = None, (marker or last_key)
+        else:
+            return
+
+
+# ----------------------------------------------------------------------------- sitemaps
+
+def sitemap(engine, url=None, _depth=0):
+    """Walk a sitemap (or sitemap index): list file URLs, and page URLs when saving page text."""
+    url = url or engine.start_url
+    if url in engine._visited or _depth > 4:
+        return
+    engine._visited.add(url)
+    engine.emit({"status": "scan", "url": url})
+    text = _fetch_xml(engine, url)
+    if text is None:
+        return
+    root = _parse_xml(text)
+    tag = _lname(root.tag)
+    if tag == "sitemapindex":
+        children = [_child_text(sm, "loc") for sm in root if _lname(sm.tag) == "sitemap"]
+        engine.log(f"Sitemap index: {len(children)} sitemap(s)")
+        for loc in children:
+            if loc:
+                sitemap(engine, loc, _depth + 1)
+        return
+
+    pages = 0
+    for entry in root:
+        if _lname(entry.tag) != "url":
+            continue
+        loc = _child_text(entry, "loc")
+        if not loc:
+            continue
+        # <image:loc>, <video:content_loc>/<video:player_loc> point at media files.
+        for sub in entry:
+            name = _lname(sub.tag)
+            if name in ("image", "video"):
+                for media in (_child_text(sub, "loc"), _child_text(sub, "content_loc"),
+                              _child_text(sub, "player_loc"), _child_text(sub, "thumbnail_loc")):
+                    if media:
+                        k = extract.kind_of(media)
+                        engine.add(media, source="sitemap", kind=None if k != "page" else "other",
+                                   thumb=media if k == "image" else None)
+        kind = extract.kind_of(loc)
+        if kind not in ("page", "code"):
+            engine.add(loc, source="sitemap", kind=kind, thumb=loc if kind == "image" else None)
+        elif engine.opts.save_pages:
+            _add_sitemap_page(engine, loc)
+            pages += 1
+    if pages:
+        engine.log(f"{pages} page(s) queued from {url}")
+
+
+def _add_sitemap_page(engine, loc):
+    fmt = engine.opts.save_pages
+    ext = {"text": "txt", "md": "md", "html": "html"}.get(fmt, "txt")
+    pr = urllib.parse.urlparse(loc)
+    slug = urllib.parse.unquote(pr.path).strip("/") or pr.netloc
+    folder = slug.rsplit("/", 1)[0] if "/" in slug else ""
+    stem = slug.rsplit("/", 1)[-1] or pr.netloc
+    rel = "/".join(part for part in (pr.netloc, folder, f"{stem}.{ext}") if part)
+    engine.add(loc, kind="page", rel=rel, source=pr.netloc, method="page")
+
+
+# ----------------------------------------------------------------------------- RSS / Atom feeds
+
+def feed(engine):
+    """List enclosures, media and item pages from an RSS or Atom feed (podcasts, blog media)."""
+    text = _fetch_xml(engine, engine.start_url)
+    if text is None:
+        return
+    root = _parse_xml(text)
+    channel = next((c for c in root if _lname(c.tag) == "channel"), root)
+    feed_title = _child_text(channel, "title") or _child_text(root, "title") or "feed"
+    folder = extract._safe_name(feed_title)[:80] if hasattr(extract, "_safe_name") else feed_title
+    items = [e for e in root.iter() if _lname(e.tag) in ("item", "entry")]
+    engine.log(f"Feed '{feed_title}': {len(items)} item(s)")
+
+    for it in items:
+        title = _child_text(it, "title") or "item"
+        page_link = ""
+        files = []
+        for ch in it.iter():
+            name = _lname(ch.tag)
+            if name == "enclosure":
+                u = ch.get("url") or ch.get("href")
+                if u:
+                    files.append((u, ch.get("type", ""), ch.get("length")))
+            elif name == "content" and ch.get("url"):          # media:content
+                files.append((ch.get("url"), ch.get("type", ""), ch.get("fileSize")))
+            elif name == "link":
+                rel = (ch.get("rel") or "").lower()
+                href = ch.get("href")
+                if rel == "enclosure" and href:
+                    files.append((href, ch.get("type", ""), ch.get("length")))
+                elif href and rel in ("", "alternate") and not page_link:
+                    page_link = href
+            elif name == "link" and ch.text and not page_link:  # RSS <link>text</link>
+                page_link = ch.text.strip()
+        if not page_link:
+            page_link = _child_text(it, "link")
+
+        added = set()
+        for u, ctype, length in files:
+            if not u or u in added:
+                continue
+            added.add(u)
+            try:
+                size = int(length)
+            except (TypeError, ValueError):
+                size = 0
+            kind = extract.kind_of(u, ctype)
+            fname = filename_from_url(u)
+            if "." not in fname:
+                fname = extract._safe_name(title)[:100]
+            engine.add(u, name=fname, source=f"feed/{folder}", rel=f"{folder}/{fname}", size=size,
+                       kind=None if kind != "page" else "other", title=title, referer=engine.start_url,
+                       thumb=u if kind == "image" else None)
+        if not files and page_link:
+            if engine.opts.save_pages:
+                _add_sitemap_page(engine, page_link)
+            else:
+                import sources as _self
+                if _self.ytdlp_matches(page_link):
+                    ytdlp(engine, page_link, referer=engine.start_url)
+
+
+# ----------------------------------------------------------------------------- GitLab
+
+def _gl(engine, api, path, params=None):
+    token = os.environ.get("GITLAB_TOKEN") or resolve_cfg("GITLAB_TOKEN", "")
+    headers = {"PRIVATE-TOKEN": token} if token else {}
+    engine.check_stop()
+    r = engine.session.get(api + path, params=params, headers=headers, timeout=60)
+    if r.status_code in (401, 403):
+        raise RuntimeError("GitLab: authentication required. Set the GITLAB_TOKEN environment variable.")
+    if r.status_code == 404:
+        raise RuntimeError(f"GitLab: not found or private: {path}")
+    r.raise_for_status()
+    return r.json()
+
+
+def gitlab(engine):
+    p = urllib.parse.urlparse(engine.start_url)
+    api = f"{p.scheme}://{p.netloc}/api/v4"
+    web_base = f"{p.scheme}://{p.netloc}"
+    if "/-/" in p.path:
+        left, right = p.path.split("/-/", 1)
+        full = left.strip("/")
+        rparts = [urllib.parse.unquote(x) for x in right.strip("/").split("/") if x]
+    else:
+        full = p.path.strip("/")
+        rparts = []
+    if not full:
+        raise RuntimeError("Enter a GitLab project URL, e.g. https://gitlab.com/group/project")
+
+    info = _gl(engine, api, f"/projects/{urllib.parse.quote(full, safe='')}")
+    pid = info["id"]
+    ref = info.get("default_branch") or "main"
+    web = info.get("web_url") or f"{web_base}/{full}"
+    name = info.get("path") or full.rsplit("/", 1)[-1]
+    engine.log(f"GitLab project {full} (default branch {ref})")
+
+    if rparts[:1] == ["releases"]:
+        _gl_releases(engine, api, pid, name)
+        return
+
+    path_prefix = ""
+    if rparts[:1] in (["tree"], ["blob"], ["raw"]) and len(rparts) > 1:
+        ref = rparts[1]
+        path_prefix = "/".join(rparts[2:])
+        if rparts[0] in ("blob", "raw"):
+            raw = f"{web}/-/raw/{ref}/{urllib.parse.quote(path_prefix)}"
+            k = extract.kind_of(path_prefix)
+            engine.add(raw, source="gitlab", rel=f"{name}/{path_prefix}",
+                       thumb=raw if k == "image" else None)
+            return
+
+    if not path_prefix:
+        engine.add(f"{web}/-/archive/{ref}/{name}-{ref}.zip", name=f"{name}-{ref}.zip", kind="archive",
+                   source="gitlab", rel=f"{name}-{ref}.zip", title=f"Source code ({ref}) as zip")
+        try:
+            _gl_releases(engine, api, pid, name)
+        except RuntimeError as exc:
+            engine.log(str(exc), "warn")
+
+    page = 1
+    while True:
+        params = {"recursive": "true", "per_page": 100, "page": page, "ref": ref}
+        if path_prefix:
+            params["path"] = path_prefix
+        tree = _gl(engine, api, f"/projects/{pid}/repository/tree", params)
+        if not tree:
+            break
+        for entry in tree:
+            if entry.get("type") != "blob":
+                continue
+            fpath = entry["path"]
+            raw = f"{web}/-/raw/{ref}/{urllib.parse.quote(fpath)}"
+            kind = extract.kind_of(fpath)
+            engine.add(raw, source="gitlab", rel=f"{name}/{fpath}",
+                       kind=None if kind != "page" else "other", thumb=raw if kind == "image" else None)
+        if len(tree) < 100:
+            break
+        page += 1
+
+
+def _gl_releases(engine, api, pid, name):
+    releases = _gl(engine, api, f"/projects/{pid}/releases", {"per_page": 100})
+    for rel in releases:
+        tag = rel.get("tag_name") or "release"
+        assets = rel.get("assets", {}) or {}
+        for link in assets.get("links", []) or []:
+            if link.get("url"):
+                fname = link.get("name") or filename_from_url(link["url"])
+                engine.add(link["url"], name=fname, source="gitlab",
+                           rel=f"{name}/releases/{tag}/{fname}", title=f"{tag}: {fname}")
+        for src in assets.get("sources", []) or []:
+            if src.get("url"):
+                fname = f"{name}-{tag}.{src.get('format', 'zip')}"
+                engine.add(src["url"], name=fname, kind="archive", source="gitlab",
+                           rel=f"{name}/releases/{tag}/{fname}", title=f"{tag} source ({src.get('format')})")
+
+
 __all__ = ["github", "internet_archive", "wayback", "gallery_dl", "ytdlp", "peertube",
+           "s3", "sitemap", "feed", "gitlab",
            "gallery_dl_matches", "ytdlp_matches", "Stopped"]

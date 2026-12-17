@@ -2,7 +2,7 @@
 
 <img src="https://img.shields.io/badge/UnboundX-Downloader-4A90D9?style=for-the-badge&logo=python&logoColor=white" alt="UnboundX Downloader"/>
 
-**Paste a link, see everything on it as thumbnails, pick what you want, download. Works with web pages, JavaScript sites, directory indexes, GitHub, the Internet Archive, the Wayback Machine, PeerTube and 1000+ video and gallery sites.**
+**Paste a link, see everything on it as thumbnails, pick what you want, download. Works with web pages, JavaScript sites, directory indexes, S3 buckets, sitemaps, RSS/podcast feeds, GitHub, GitLab, the Internet Archive, the Wayback Machine, PeerTube and 1000+ video and gallery sites.**
 
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-22c55e?style=flat-square)](LICENSE)
@@ -78,12 +78,16 @@ With *Site type: auto* the right method is picked from the link:
 | `github.com/user` | Every public repository as a zip | `github` |
 | `github.com/user/repo` | Source zip, all release assets, every file in the repo | `github` |
 | `github.com/user/repo/tree/branch/folder`, `/blob/...`, `/releases` | That folder, file or the releases | `github` |
+| `gitlab.com/group/project` (and self-hosted GitLab) | Source zip, release assets, every file; `/-/tree/`, `/-/blob/`, `/-/releases` too | `gitlab` |
 | `archive.org/details/<item>` | Every file in the item (originals and derived copies) | `archive` |
 | `archive.org/details/<collection>` | Every item in the collection as a zip | `archive` |
 | `web.archive.org/web/<date>/<site>/` | Every file the Wayback Machine captured under that address | `wayback` |
 | `web.archive.org/web/<date>/<page>` | The archived page and every file it references | `wayback` |
 | Apache, nginx, lighttpd, Caddy, IIS, Python `http.server`, h5ai indexes | Every file, recursively | `listing` |
 | nginx `autoindex_format json`, Caddy JSON | Every file, recursively | `json` |
+| S3-style buckets (AWS S3, DigitalOcean Spaces, Cloudflare R2, MinIO, GCS XML) | Every object in the bucket (follows pagination) | `s3` |
+| `sitemap.xml` / sitemap index (gzip ok) | Every file it lists, plus every page as text when *Save page text* is on | `sitemap` |
+| RSS / Atom feeds | Enclosures and media — podcasts, blog images/video | `feed` |
 | YouTube, Vimeo, SoundCloud, Twitch, Dailymotion, … (playlists and channels too) | Every video/track, via [yt-dlp](https://github.com/yt-dlp/yt-dlp) | `media` |
 | Instagram, Reddit, DeviantArt, Pixiv, Imgur, Wikimedia, … | Every image, via [gallery-dl](https://github.com/mikf/gallery-dl) if installed | `gallery` |
 | PeerTube instances (`/videos/browse`) | Every public video | `peertube` |
@@ -135,8 +139,17 @@ python downloader.py --url "https://example.com/gallery" --type image --render
 # All PDFs from a course site, following links two levels deep
 python downloader.py --url "https://example.com/course/" --ext pdf --depth 2
 
-# Release assets of a GitHub project
+# Release assets of a GitHub or GitLab project
 python downloader.py --url "https://github.com/owner/repo/releases" --type archive
+
+# Every object in an open S3 bucket
+python downloader.py --url "https://data.example.com/" --mode s3
+
+# A whole podcast feed
+python downloader.py --url "https://example.com/podcast.rss" --type audio
+
+# Archive a whole site's text from its sitemap
+python downloader.py --url "https://example.com/sitemap.xml" --pages text
 
 # Everything the Wayback Machine has under an old site
 python downloader.py --url "https://web.archive.org/web/2008/http://example.com/files/"
@@ -203,7 +216,8 @@ Defaults live in `config.py`; CLI flags and the GUI override them.
 | `SAVE_PAGES` | `""` | Save page text: `""`, `text`, `md` or `html` |
 | `DELAY_SEC` | `0.5` | Pause between requests |
 | `TIMEOUT_SEC` | `120` | Per-request timeout |
-| `GITHUB_TOKEN` | `""` | Optional; prefer the environment variable |
+| `GITHUB_TOKEN` | `""` | Optional GitHub API token; prefer the environment variable |
+| `GITLAB_TOKEN` | `""` | Optional GitLab token for private/self-hosted projects |
 | `HEADERS` | Chrome-like | HTTP headers sent with every request |
 
 ---

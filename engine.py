@@ -58,7 +58,8 @@ DEFAULT_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
-MODES = ("auto", "page", "listing", "json", "github", "archive", "wayback", "gallery", "media", "peertube")
+MODES = ("auto", "page", "listing", "json", "sitemap", "feed", "s3", "github", "gitlab",
+         "archive", "wayback", "gallery", "media", "peertube")
 ALL_EXTENSIONS = {"*", "all", "any"}
 
 LISTING_TITLE_MARKERS = ("index of /", "directory listing for", "[to parent directory]")
@@ -183,6 +184,8 @@ class Engine:
                 "media": sources.ytdlp, "peertube": sources.peertube,
                 "json": Engine._discover_json, "listing": Engine._discover_listing,
                 "page": Engine._discover_page,
+                "gitlab": sources.gitlab, "s3": sources.s3,
+                "sitemap": sources.sitemap, "feed": sources.feed,
             }[mode]
             handler(self)
         except Stopped:
@@ -208,6 +211,11 @@ class Engine:
             return "archive"
         if host == "web.archive.org":
             return "wayback"
+        if host in ("gitlab.com", "www.gitlab.com") or host.startswith("gitlab."):
+            return "gitlab"
+        low = path.lower()
+        if low.endswith(".xml.gz") and "sitemap" in low:
+            return "sitemap"
         if path == "/videos/browse":
             return "peertube"
         if sources.gallery_dl_matches(url):
@@ -221,6 +229,13 @@ class Engine:
         if page.is_json and parse_json_listing(page.text) is not None:
             return "json"
         lower = page.text.lower()
+        head = lower[:4000]
+        if "<listbucketresult" in head:
+            return "s3"
+        if "<sitemapindex" in head or "<urlset" in head:
+            return "sitemap"
+        if "<rss" in head or ("<feed" in head and "w3.org/2005/atom" in head):
+            return "feed"
         if "peertube" in lower and ("<my-app" in lower or "/api/v1/" in lower) and \
                 path in ("", "/videos/browse", "/videos/local", "/videos/trending", "/videos/recently-added"):
             return "peertube"

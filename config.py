@@ -12,7 +12,8 @@ DELAY_SEC = 0.5
 TIMEOUT_SEC = 120
 
 # Site type: "auto" (detect) or one of
-# "page", "listing", "json", "github", "archive", "wayback", "gallery", "media", "peertube"
+# "page", "listing", "json", "sitemap", "feed", "s3", "github", "gitlab",
+# "archive", "wayback", "gallery", "media", "peertube"
 MODE = "auto"
 
 # Page mode: how many levels of same-site links to follow (0 = start page only)
@@ -37,6 +38,10 @@ SAVE_PAGES = ""
 # Optional GitHub token: raises the API limit from 60 to 5000 requests/hour.
 # Prefer the GITHUB_TOKEN environment variable so the token never ends up in git.
 GITHUB_TOKEN = ""
+
+# Optional GitLab token: needed for private or self-hosted GitLab projects.
+# Prefer the GITLAB_TOKEN environment variable.
+GITLAB_TOKEN = ""
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
